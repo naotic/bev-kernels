@@ -8,8 +8,8 @@ template <typename scalar_t>
 __device__ inline scalar_t msda_im2col_bilinear(
     const scalar_t *bottom_data, int height, int width, int nheads, int channels,
     scalar_t h, scalar_t w, int m, int c) {
-  const int h_low = floorf(static_cast<float>(h));
-  const int w_low = floorf(static_cast<float>(w));
+  const int h_low = floor(h);
+  const int w_low = floor(w);
   const int h_high = h_low + 1;
   const int w_high = w_low + 1;
 
@@ -423,14 +423,14 @@ __global__ void ms_deform_im2col_spec_forward_f16_warp4_shm_ptr_kernel(
 
 #include <musa_runtime.h>
 
-template <typename scalar_t>
+template <bool scatter_value, typename scalar_t>
 __device__ void msda_col2im_bilinear_grad(
     const scalar_t *bottom_data, int height, int width, int nheads, int channels,
     scalar_t h, scalar_t w, int m, int c, const scalar_t &top_grad,
     const scalar_t &attn_weight, scalar_t *grad_value, scalar_t *grad_w_acc,
     scalar_t *grad_h_acc, scalar_t *grad_a_acc) {
-  const int h_low = floorf(static_cast<float>(h));
-  const int w_low = floorf(static_cast<float>(w));
+  const int h_low = floor(h);
+  const int w_low = floor(w);
   const int h_high = h_low + 1;
   const int w_high = w_low + 1;
 
@@ -457,7 +457,7 @@ __device__ void msda_col2im_bilinear_grad(
     v1 = bottom_data[ptr1];
     grad_h_weight -= hw * v1;
     grad_w_weight -= hh * v1;
-    atomicAdd(grad_value + ptr1, w1 * top_grad_value);
+    if constexpr (scatter_value) atomicAdd(grad_value + ptr1, w1 * top_grad_value);
   }
   scalar_t v2 = 0;
   if (h_low >= 0 && w_high <= width - 1) {
@@ -465,7 +465,7 @@ __device__ void msda_col2im_bilinear_grad(
     v2 = bottom_data[ptr2];
     grad_h_weight -= lw * v2;
     grad_w_weight += hh * v2;
-    atomicAdd(grad_value + ptr2, w2 * top_grad_value);
+    if constexpr (scatter_value) atomicAdd(grad_value + ptr2, w2 * top_grad_value);
   }
   scalar_t v3 = 0;
   if (h_high <= height - 1 && w_low >= 0) {
@@ -473,7 +473,7 @@ __device__ void msda_col2im_bilinear_grad(
     v3 = bottom_data[ptr3];
     grad_h_weight += hw * v3;
     grad_w_weight -= lh * v3;
-    atomicAdd(grad_value + ptr3, w3 * top_grad_value);
+    if constexpr (scatter_value) atomicAdd(grad_value + ptr3, w3 * top_grad_value);
   }
   scalar_t v4 = 0;
   if (h_high <= height - 1 && w_high <= width - 1) {
@@ -481,7 +481,7 @@ __device__ void msda_col2im_bilinear_grad(
     v4 = bottom_data[ptr4];
     grad_h_weight += lw * v4;
     grad_w_weight += lh * v4;
-    atomicAdd(grad_value + ptr4, w4 * top_grad_value);
+    if constexpr (scatter_value) atomicAdd(grad_value + ptr4, w4 * top_grad_value);
   }
 
   const scalar_t val = (w1 * v1 + w2 * v2 + w3 * v3 + w4 * v4);
@@ -493,6 +493,7 @@ __device__ void msda_col2im_bilinear_grad(
 // Precomputed version for backward bilinear grad:
 // - h_im/w_im 的 floor/bounds/权重(w1..w4)由调用方提前计算
 // - 本 helper 只做 corner load + grad 计算 + atomicAdd（数学与原 helper 对齐）
+template <bool scatter_value>
 __device__ inline void msda_col2im_bilinear_grad_precomp_f32(
     const float *bottom_data, int height, int width, int channels,
     int h_low_ptr_offset, int h_high_ptr_offset, int w_low_ptr_offset,
@@ -510,7 +511,7 @@ __device__ inline void msda_col2im_bilinear_grad_precomp_f32(
     v1 = bottom_data[ptr1];
     grad_h_weight -= hw * v1;
     grad_w_weight -= hh * v1;
-    atomicAdd(grad_value + ptr1, w1 * top_grad_value);
+    if constexpr (scatter_value) atomicAdd(grad_value + ptr1, w1 * top_grad_value);
   }
 
   float v2 = 0.f;
@@ -519,7 +520,7 @@ __device__ inline void msda_col2im_bilinear_grad_precomp_f32(
     v2 = bottom_data[ptr2];
     grad_h_weight -= lw * v2;
     grad_w_weight += hh * v2;
-    atomicAdd(grad_value + ptr2, w2 * top_grad_value);
+    if constexpr (scatter_value) atomicAdd(grad_value + ptr2, w2 * top_grad_value);
   }
 
   float v3 = 0.f;
@@ -528,7 +529,7 @@ __device__ inline void msda_col2im_bilinear_grad_precomp_f32(
     v3 = bottom_data[ptr3];
     grad_h_weight += hw * v3;
     grad_w_weight -= lh * v3;
-    atomicAdd(grad_value + ptr3, w3 * top_grad_value);
+    if constexpr (scatter_value) atomicAdd(grad_value + ptr3, w3 * top_grad_value);
   }
 
   float v4 = 0.f;
@@ -537,7 +538,7 @@ __device__ inline void msda_col2im_bilinear_grad_precomp_f32(
     v4 = bottom_data[ptr4];
     grad_h_weight += lw * v4;
     grad_w_weight += lh * v4;
-    atomicAdd(grad_value + ptr4, w4 * top_grad_value);
+    if constexpr (scatter_value) atomicAdd(grad_value + ptr4, w4 * top_grad_value);
   }
 
   const float val = (w1 * v1 + w2 * v2 + w3 * v3 + w4 * v4);
@@ -635,6 +636,7 @@ __device__ inline scalar_t msda_grad_col_load(
   return grad_col[b * s0 + q * s1 + m * s2 + c * s3];
 }
 
+template <bool scatter_value>
 __global__ void ms_deform_col2im_channels32_warp_reduce_f32_kernel(
     const int n, const float *grad_col, int64_t g_stride_b, int64_t g_stride_q,
     int64_t g_stride_m, int64_t g_stride_c, bool grad_col_contiguous,
@@ -760,7 +762,7 @@ __global__ void ms_deform_col2im_channels32_warp_reduce_f32_kernel(
       __syncwarp();
 
       if (sh_do_compute[warp_id]) {
-        msda_col2im_bilinear_grad_precomp_f32(
+        msda_col2im_bilinear_grad_precomp_f32<scatter_value>(
             data_value_ptr, spatial_h, spatial_w, channels,
             sh_h_low_ptr_offset[warp_id], sh_h_high_ptr_offset[warp_id],
             sh_w_low_ptr_offset[warp_id], sh_w_high_ptr_offset[warp_id],
@@ -788,7 +790,7 @@ __global__ void ms_deform_col2im_channels32_warp_reduce_f32_kernel(
 }
 
 // SpecA/SpecB bwd：对 (NUM_LEVELS, NUM_POINTS) 做编译期展开，减少循环与部分索引开销。
-template <int NUM_LEVELS, int NUM_POINTS>
+template <int NUM_LEVELS, int NUM_POINTS, bool scatter_value>
 __global__ void ms_deform_col2im_channels32_warp_reduce_f32_kernel_spec(
     const int n, const float *grad_col, int64_t g_stride_b, int64_t g_stride_q,
     int64_t g_stride_m, int64_t g_stride_c, bool grad_col_contiguous,
@@ -909,7 +911,7 @@ __global__ void ms_deform_col2im_channels32_warp_reduce_f32_kernel_spec(
       __syncwarp();
 
       if (sh_do_compute[warp_id]) {
-        msda_col2im_bilinear_grad_precomp_f32(
+        msda_col2im_bilinear_grad_precomp_f32<scatter_value>(
             data_value_ptr, spatial_h, spatial_w, channels,
             sh_h_low_ptr_offset[warp_id], sh_h_high_ptr_offset[warp_id],
             sh_w_low_ptr_offset[warp_id], sh_w_high_ptr_offset[warp_id],
@@ -953,6 +955,7 @@ __global__ void ms_deform_col2im_channels32_warp_reduce_f32_kernel_spec(
 //
 // fp32 precomp grad helper, but reading __half value into float and scattering
 // into an fp32 grad_value buffer.
+template <bool scatter_value>
 __device__ inline void msda_col2im_bilinear_grad_precomp_f16(
     const __half *bottom_data, int height, int width, int channels,
     int h_low_ptr_offset, int h_high_ptr_offset, int w_low_ptr_offset,
@@ -970,7 +973,7 @@ __device__ inline void msda_col2im_bilinear_grad_precomp_f16(
     v1 = __half2float(bottom_data[ptr1]);
     grad_h_weight -= hw * v1;
     grad_w_weight -= hh * v1;
-    atomicAdd(grad_value + ptr1, w1 * top_grad_value);  // fp32 atomic
+    if constexpr (scatter_value) atomicAdd(grad_value + ptr1, w1 * top_grad_value);
   }
 
   float v2 = 0.f;
@@ -979,7 +982,7 @@ __device__ inline void msda_col2im_bilinear_grad_precomp_f16(
     v2 = __half2float(bottom_data[ptr2]);
     grad_h_weight -= lw * v2;
     grad_w_weight += hh * v2;
-    atomicAdd(grad_value + ptr2, w2 * top_grad_value);
+    if constexpr (scatter_value) atomicAdd(grad_value + ptr2, w2 * top_grad_value);
   }
 
   float v3 = 0.f;
@@ -988,7 +991,7 @@ __device__ inline void msda_col2im_bilinear_grad_precomp_f16(
     v3 = __half2float(bottom_data[ptr3]);
     grad_h_weight += hw * v3;
     grad_w_weight -= lh * v3;
-    atomicAdd(grad_value + ptr3, w3 * top_grad_value);
+    if constexpr (scatter_value) atomicAdd(grad_value + ptr3, w3 * top_grad_value);
   }
 
   float v4 = 0.f;
@@ -997,7 +1000,7 @@ __device__ inline void msda_col2im_bilinear_grad_precomp_f16(
     v4 = __half2float(bottom_data[ptr4]);
     grad_h_weight += lw * v4;
     grad_w_weight += lh * v4;
-    atomicAdd(grad_value + ptr4, w4 * top_grad_value);
+    if constexpr (scatter_value) atomicAdd(grad_value + ptr4, w4 * top_grad_value);
   }
 
   const float val = (w1 * v1 + w2 * v2 + w3 * v3 + w4 * v4);
@@ -1018,7 +1021,7 @@ __device__ inline float msda_grad_col_load_f16(
   return __half2float(grad_col[b * s0 + q * s1 + m * s2 + c * s3]);
 }
 
-template <int NUM_LEVELS, int NUM_POINTS>
+template <int NUM_LEVELS, int NUM_POINTS, bool scatter_value>
 __global__ void ms_deform_col2im_channels32_warp_reduce_f16_kernel_spec(
     const int n, const __half *grad_col, int64_t g_stride_b, int64_t g_stride_q,
     int64_t g_stride_m, int64_t g_stride_c, bool grad_col_contiguous,
@@ -1137,7 +1140,7 @@ __global__ void ms_deform_col2im_channels32_warp_reduce_f16_kernel_spec(
       __syncwarp();
 
       if (sh_do_compute[warp_id]) {
-        msda_col2im_bilinear_grad_precomp_f16(
+        msda_col2im_bilinear_grad_precomp_f16<scatter_value>(
             data_value_ptr, spatial_h, spatial_w, channels,
             sh_h_low_ptr_offset[warp_id], sh_h_high_ptr_offset[warp_id],
             sh_w_low_ptr_offset[warp_id], sh_w_high_ptr_offset[warp_id],
@@ -1165,7 +1168,7 @@ __global__ void ms_deform_col2im_channels32_warp_reduce_f16_kernel_spec(
   (void)batch_size;
 }
 
-template <typename scalar_t>
+template <bool scatter_value, typename scalar_t>
 __global__ void ms_deformable_col2im_shm_stride_v1_kernel(
     const int n, const scalar_t *grad_col, int64_t g_stride_b, int64_t g_stride_q,
     int64_t g_stride_m, int64_t g_stride_c, bool grad_col_contiguous,
@@ -1235,7 +1238,7 @@ __global__ void ms_deformable_col2im_shm_stride_v1_kernel(
         if (h_im > static_cast<scalar_t>(-1) && w_im > static_cast<scalar_t>(-1) &&
             h_im < static_cast<scalar_t>(spatial_h) &&
             w_im < static_cast<scalar_t>(spatial_w)) {
-          msda_col2im_bilinear_grad(
+          msda_col2im_bilinear_grad<scatter_value>(
               data_value_ptr, spatial_h, spatial_w, num_heads, channels, h_im,
               w_im, m_col, c_col, top_grad, weight, grad_value_ptr,
               cache_grad_sampling_loc + (threadIdx.x << 1),
