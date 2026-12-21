@@ -1,4 +1,7 @@
 #include <ATen/ATen.h>
+#include <ATen/Context.h>
+#include <c10/core/DeviceGuard.h>
+#include "torch_musa/csrc/core/MUSAException.h"
 // #include <ATen/cuda/CUDAContext.h>
 #include <ATen/musa/MUSAContext.h>
 #include <torch/extension.h>
@@ -9,6 +12,7 @@
 #include <type_traits>
 
 #include "ms_deform_attn_kernels.cuh"
+#include "msda_deterministic.cuh"
 
 static constexpr int kSpecHeads = 8;
 static constexpr int kSpecChannels = 32;
@@ -158,6 +162,7 @@ static void launch_im2col_spec_f16(musaStream_t stream, int num_levels,
 }
 
 // fp16 col2im launch: grad_value points to an fp32 accumulation buffer.
+template <bool scatter_value>
 static void launch_col2im_spec_f16(
     musaStream_t stream, int num_levels, int num_point, const int n,
     const __half *grad_col, int64_t g_stride_b, int64_t g_stride_q,
@@ -173,7 +178,7 @@ static void launch_col2im_spec_f16(
   at::musa::FastDivmod fastdivmod_num_heads(num_heads);
   at::musa::FastDivmod fastdivmod_num_query(num_query);
   if (num_levels == 1 && num_point == 4) {
-    ms_deform_col2im_channels32_warp_reduce_f16_kernel_spec<1, 4>
+    ms_deform_col2im_channels32_warp_reduce_f16_kernel_spec<1, 4, scatter_value>
         <<<blocks, threads, 0, stream>>>(
             n, grad_col, g_stride_b, g_stride_q, g_stride_m, g_stride_c,
             grad_contig, data_value, data_spatial_shapes,
@@ -183,7 +188,7 @@ static void launch_col2im_spec_f16(
             grad_attn_weight, fastdivmod_channels, fastdivmod_num_heads,
             fastdivmod_num_query);
   } else {  // num_levels == 4 && num_point == 8
-    ms_deform_col2im_channels32_warp_reduce_f16_kernel_spec<4, 8>
+    ms_deform_col2im_channels32_warp_reduce_f16_kernel_spec<4, 8, scatter_value>
         <<<blocks, threads, 0, stream>>>(
             n, grad_col, g_stride_b, g_stride_q, g_stride_m, g_stride_c,
             grad_contig, data_value, data_spatial_shapes,
@@ -195,7 +200,7 @@ static void launch_col2im_spec_f16(
   }
 }
 
-template <typename scalar_t>
+template <bool scatter_value, typename scalar_t>
 void launch_col2im(musaStream_t stream, const int n, const scalar_t *grad_col,
                    int64_t g_stride_b, int64_t g_stride_q, int64_t g_stride_m,
                    int64_t g_stride_c, bool grad_contig,
@@ -218,7 +223,7 @@ void launch_col2im(musaStream_t stream, const int n, const scalar_t *grad_col,
     at::musa::FastDivmod fastdivmod_num_heads(num_heads);
     at::musa::FastDivmod fastdivmod_num_query(num_query);
     if (num_levels == 1 && num_point == 4) {
-      ms_deform_col2im_channels32_warp_reduce_f32_kernel_spec<1, 4><<<
+      ms_deform_col2im_channels32_warp_reduce_f32_kernel_spec<1, 4, scatter_value><<<
           blocks, threads, 0, stream>>>(
           n, reinterpret_cast<const float *>(grad_col), g_stride_b, g_stride_q,
           g_stride_m, g_stride_c, grad_contig,
@@ -232,7 +237,7 @@ void launch_col2im(musaStream_t stream, const int n, const scalar_t *grad_col,
           reinterpret_cast<float *>(grad_attn_weight), fastdivmod_channels,
           fastdivmod_num_heads, fastdivmod_num_query);
     } else if (num_levels == 4 && num_point == 8) {
-      ms_deform_col2im_channels32_warp_reduce_f32_kernel_spec<4, 8><<<
+      ms_deform_col2im_channels32_warp_reduce_f32_kernel_spec<4, 8, scatter_value><<<
           blocks, threads, 0, stream>>>(
           n, reinterpret_cast<const float *>(grad_col), g_stride_b, g_stride_q,
           g_stride_m, g_stride_c, grad_contig,
@@ -246,7 +251,7 @@ void launch_col2im(musaStream_t stream, const int n, const scalar_t *grad_col,
           reinterpret_cast<float *>(grad_attn_weight), fastdivmod_channels,
           fastdivmod_num_heads, fastdivmod_num_query);
     } else {
-      ms_deform_col2im_channels32_warp_reduce_f32_kernel<<<
+      ms_deform_col2im_channels32_warp_reduce_f32_kernel<scatter_value><<<
           blocks, threads, 0, stream>>>(
           n, reinterpret_cast<const float *>(grad_col), g_stride_b, g_stride_q,
           g_stride_m, g_stride_c, grad_contig,
@@ -274,7 +279,7 @@ void launch_col2im(musaStream_t stream, const int n, const scalar_t *grad_col,
   at::musa::FastDivmod fastdivmod_channels(channels);
   at::musa::FastDivmod fastdivmod_num_heads(num_heads);
   at::musa::FastDivmod fastdivmod_num_query(num_query);
-  ms_deformable_col2im_shm_stride_v1_kernel<scalar_t>
+  ms_deformable_col2im_shm_stride_v1_kernel<scatter_value, scalar_t>
       <<<blocks, threads, shmem, stream>>>(
           n, grad_col, g_stride_b, g_stride_q, g_stride_m, g_stride_c,
           grad_contig, data_value, data_spatial_shapes, data_level_start_index,
@@ -411,7 +416,8 @@ at::Tensor msda_forward_musa(const at::Tensor &value,
   return output;
 }
 
-void msda_backward_musa(
+template <bool scatter_value>
+static void msda_backward_musa_impl(
     const at::Tensor &value, const at::Tensor &spatial_shapes,
     const at::Tensor &level_start_index, const at::Tensor &sampling_loc,
     const at::Tensor &attn_weight, const at::Tensor &grad_output,
@@ -495,12 +501,19 @@ void msda_backward_musa(
           reinterpret_cast<__half *>(grad_attn_weight.data_ptr<at::Half>()) +
           static_cast<int64_t>(n) * im2col_step_ * per_attn_weight_size;
 
-      launch_col2im_spec_f16(
+      launch_col2im_spec_f16<scatter_value>(
           stream, num_levels, num_point, n_kernels, gptr, sb, sq, sm, sc,
           grad_contig, vptr, spatial_shapes.data_ptr<int64_t>(),
           level_start_index.data_ptr<int64_t>(), lptr, aptr, im2col_step_,
           spatial_size, num_heads, channels, num_query, gvptr_f32, gslptr,
           gaptr);
+      if constexpr (!scatter_value) {
+        launch_deterministic_grad_value(
+            stream, gptr, sb, sq, sm, sc, spatial_shapes.data_ptr<int64_t>(),
+            level_start_index.data_ptr<int64_t>(), lptr, aptr, im2col_step_,
+            spatial_size, num_heads, channels, num_levels, num_query, num_point,
+            gvptr_f32);
+      }
     }
     // Narrow fp32 grad_value accumulator -> half grad_value output.
     grad_value.copy_(grad_value_f32);
@@ -532,14 +545,35 @@ void msda_backward_musa(
           scalar_t *gaptr = grad_attn_weight.data_ptr<scalar_t>() +
               static_cast<int64_t>(n) * im2col_step_ * per_attn_weight_size;
 
-          launch_col2im(
+          launch_col2im<scatter_value>(
               stream, n_kernels, gptr, sb, sq, sm, sc, grad_contig, vptr,
               spatial_shapes.data_ptr<int64_t>(),
               level_start_index.data_ptr<int64_t>(), lptr, aptr, im2col_step_,
               spatial_size, num_heads, channels, num_levels, num_query, num_point,
               gvptr, gslptr, gaptr, force_generic_col2im);
+          if constexpr (!scatter_value) {
+            launch_deterministic_grad_value(
+                stream, gptr, sb, sq, sm, sc, spatial_shapes.data_ptr<int64_t>(),
+                level_start_index.data_ptr<int64_t>(), lptr, aptr, im2col_step_,
+                spatial_size, num_heads, channels, num_levels, num_query, num_point,
+                gvptr);
+          }
         });
   }
+}
+
+void msda_backward_musa(
+    const at::Tensor &value, const at::Tensor &spatial_shapes,
+    const at::Tensor &level_start_index, const at::Tensor &sampling_loc,
+    const at::Tensor &attn_weight, const at::Tensor &grad_output,
+    at::Tensor &grad_value, at::Tensor &grad_sampling_loc,
+    at::Tensor &grad_attn_weight, int im2col_step, bool force_generic_col2im) {
+  const c10::DeviceGuard guard(value.device());
+  auto impl = at::globalContext().deterministicAlgorithms()
+                  ? msda_backward_musa_impl<false> : msda_backward_musa_impl<true>;
+  impl(value, spatial_shapes, level_start_index, sampling_loc, attn_weight,
+       grad_output, grad_value, grad_sampling_loc, grad_attn_weight, im2col_step,
+       force_generic_col2im);
 }
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
